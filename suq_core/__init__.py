@@ -22,6 +22,8 @@ from .slope_units import (
 from .watershed import WatershedGrid, prepare_watershed_grid, watershed_half_basins
 from .cleaning import clean_slope_units
 from .metrics import SlopeUnitMetrics, compute_segmentation_metrics, compute_f_scores
+from .predefined import build_predefined, overlay_predefined, stamp_predefined
+from .split import Splitter
 from .optimize import OptimizationResult, optimize_slope_units
 
 __all__ = [
@@ -53,6 +55,10 @@ __all__ = [
     "SlopeUnitMetrics",
     "compute_segmentation_metrics",
     "compute_f_scores",
+    "build_predefined",
+    "overlay_predefined",
+    "stamp_predefined",
+    "Splitter",
     "OptimizationResult",
     "optimize_slope_units",
 ]

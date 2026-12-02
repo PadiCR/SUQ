@@ -20,6 +20,7 @@ import numpy as np
 
 from ..suq_core.cleaning import absorb_enclosed_units, assign_classes, clean_slope_units
 from ..suq_core.slope_units import create_slope_units, nest_layers
+from ..suq_core.predefined import stamp_predefined
 from ..suq_core.terrain import aspect_cover_mask
 
 
@@ -162,6 +163,7 @@ class SUQNestedAlgorithm(SUQBaseAlgorithm):
         )
         self.add_clean_method_parameter(self.CLEAN_METHOD, "Cleaning method (used when the size above is > 0)")
         self.add_plains_water_parameters(slope_and_area=True)
+        self.add_predefined_parameter()
         self.add_engine_parameters()
         self.addParameter(
             QgsProcessingParameterFolderDestination(
@@ -215,6 +217,9 @@ class SUQNestedAlgorithm(SUQBaseAlgorithm):
             **self.exclusion_kwargs(parameters, context),
         )
 
+        predefined = self.load_predefined(
+            parameters, context, feedback, dem_layer, dem_data, valid_mask
+        )
         clean_method, clean_drainage = self.clean_method_and_drainage(
             parameters, self.CLEAN_METHOD, context, feedback, dem_data, valid_mask,
             needed=cleansize > 0,
@@ -249,6 +254,7 @@ class SUQNestedAlgorithm(SUQBaseAlgorithm):
                     cover_mask=cover,
                     half_basin_provider=provider,
                     valid_mask=valid_mask,
+                    predefined_mask=predefined.mask if predefined is not None else None,
                 )
                 labels = res.labels
                 if cleansize > 0:
@@ -261,6 +267,7 @@ class SUQNestedAlgorithm(SUQBaseAlgorithm):
                         method=clean_method,
                         plains_mask=plains_mask,
                         drainage=clean_drainage,
+                        flow_mask=predefined.mask if predefined is not None else None,
                     )
                 raw_layers.append(labels)
                 pcb(45 + int(40 * (n_done + 1) / len(cv_levels)))
@@ -291,6 +298,7 @@ class SUQNestedAlgorithm(SUQBaseAlgorithm):
         for cv_val, (lbl, parent_map, moved) in zip(cv_levels, nest_layers(raw_layers)):
             if plains_cls is not None or water_cls is not None:
                 lbl = assign_classes(lbl, valid_mask, plains_cls, water_cls, absorbed, relabel=False)
+            lbl = stamp_predefined(lbl, predefined)
             nested_layers.append((cv_val, lbl, parent_map))
             if moved > 0:
                 feedback.pushInfo(
@@ -308,10 +316,15 @@ class SUQNestedAlgorithm(SUQBaseAlgorithm):
             )
             for su_id, attr_dict in attrs.items():
                 attr_dict["parent_su"] = int(parent_map.get(su_id, 0))
-            polygonize_labels(lbl, dem_data, gpkg_path, extra_attributes=attrs)
+            polygonize_labels(
+                lbl, dem_data, gpkg_path, extra_attributes=attrs, predefined=predefined
+            )
 
+            self.report_strips(predefined, feedback)
             if idx == 0 and out_base_vec:
-                polygonize_labels(lbl, dem_data, out_base_vec, extra_attributes=attrs)
+                polygonize_labels(
+                    lbl, dem_data, out_base_vec, extra_attributes=attrs, predefined=predefined
+                )
 
             feedback.pushInfo(
                 f"Layer {idx} (cvmin={cv_val}): {int(lbl.max())} polygons -> {gpkg_path}"

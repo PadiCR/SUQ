@@ -7,13 +7,20 @@ import os
 import time
 from typing import Dict, Optional, Tuple
 import numpy as np
+from osgeo import ogr
 from qgis.core import (
+    NULL,
+    QgsFeatureRequest,
+    QgsProcessing,
     QgsProcessingAlgorithm,
     QgsProcessingException,
     QgsProcessingFeedback,
+    QgsProcessingFeatureSource,
     QgsProcessingParameterEnum,
+    QgsProcessingParameterFeatureSource,
     QgsProcessingParameterNumber,
 )
+from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QIcon
 
 from ..suq_core.dem_io import RasterData, read_raster
@@ -26,7 +33,24 @@ from ..suq_core.terrain import (
     detect_water_bodies,
 )
 from ..suq_core.cleaning import absorb_enclosed_units, assign_classes
+from ..suq_core.predefined import build_predefined
 from ..suq_core.watershed import prepare_watershed_grid, watershed_half_basins
+
+
+def plain_value(value):
+    """Attribute value of QGIS as int, float, str or None."""
+    if value is None or value == NULL:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float, str)):
+        return value
+    if hasattr(value, "toString"):
+        try:
+            return value.toString(Qt.DateFormat.ISODate)
+        except TypeError:
+            return value.toString()
+    return str(value)
 
 
 class SUQBaseAlgorithm(QgsProcessingAlgorithm):
@@ -47,10 +71,16 @@ class SUQBaseAlgorithm(QgsProcessingAlgorithm):
         "DEM": "Elevation raster in a projected coordinate system with metres as units. "
         "No-data cells are left out.",
         "INPUT_SU": "Raster of slope unit IDs, for example the output of Create Slope "
-        "Units. 0 or no-data = no unit; alluvial plains (-1) and water bodies (-2) are kept "
-        "as they are.",
+        "Units. 0 or no-data = no unit; alluvial plains (-1), water bodies (-2) and "
+        "predefined units (-1001 and below) are kept as they are.",
         "PLAINS": "Optional raster of flat areas to leave out (valley floors, alluvial "
         "plains): every cell with a value gets no slope unit.",
+        "PREDEFINED": "Optional polygons that become units of their own, with their exact "
+        "borders and attributes: water bodies, plains, dams, road cuts and fills, terraces... "
+        "The flow is calculated on the whole DEM, but the cells of these polygons do not count "
+        "in the statistics (variance and area) of the slope units. Units cut into several "
+        "pieces become several units. They are written as -1001, -1002, ... "
+        "(class 'Predefined unit').",
         "THRESH": "Flow accumulation area (m²) that defines the first, coarsest stream "
         "network and its half-basins. It is lowered at every iteration. Larger values "
         "start from fewer, larger half-basins.",
@@ -114,7 +144,7 @@ class SUQBaseAlgorithm(QgsProcessingAlgorithm):
         "• Aspect: the one with the most similar mean aspect.<br>"
         "• Hydrological: like Aspect, but never across a ridge or a river.",
         "OUTPUT_RASTER": "Raster of slope unit IDs (1, 2, ...); alluvial plains = -1, water "
-        "bodies = -2, 0 = no data.",
+        "bodies = -2, predefined units = -1001, -1002, ..., 0 = no data.",
         "OUTPUT_VECTOR": "Polygons of the slope units, alluvial plains and water bodies, with "
         "their class, area (m²) and, for slope units, the morphometric attributes.",
         "OUTPUT_CV_MAP": "Raster with the circular variance of the unit each cell "
@@ -365,6 +395,74 @@ class SUQBaseAlgorithm(QgsProcessingAlgorithm):
             kw["water_tolerance"] = self.parameterAsDouble(parameters, self.WATER_TOLERANCE, context)
         return kw
 
+    # ------------------------------------------------------------------- predefined units
+    PREDEFINED = "PREDEFINED"
+
+    def add_predefined_parameter(self):
+        self.addParameter(
+            QgsProcessingParameterFeatureSource(
+                self.PREDEFINED,
+                "Predefined slope units (polygons)",
+                types=[QgsProcessing.TypeVectorPolygon],
+                optional=True,
+            )
+        )
+
+    @staticmethod
+    def read_polygons(source, crs, context):
+        """``(id, OGR geometry, attributes)`` of the features of a source, in ``crs``."""
+        request = QgsFeatureRequest()
+        if source.sourceCrs().isValid() and crs.isValid() and source.sourceCrs() != crs:
+            request.setDestinationCrs(crs, context.transformContext())
+        names = [f.name() for f in source.fields()]
+        out = []
+        for feat in source.getFeatures(
+            request, QgsProcessingFeatureSource.FlagSkipGeometryValidityChecks
+        ):
+            if not feat.hasGeometry():
+                continue
+            geom = ogr.CreateGeometryFromWkb(bytes(feat.geometry().asWkb()))
+            attrs = {
+                name: plain_value(value)
+                for name, value in zip(names, feat.attributes())
+                if name.lower() not in ("fid", "ogc_fid")
+            }
+            out.append((feat.id(), geom, attrs))
+        return out
+
+    def load_predefined(self, parameters, context, feedback, dem_layer, dem_data, valid_mask):
+        """
+        PredefinedSet of the layer given by the user, or None. The predefined units have
+        priority over the plains and water bodies of the tool.
+        """
+        source = self.parameterAsSource(parameters, self.PREDEFINED, context)
+        if source is None:
+            return None
+        features = self.read_polygons(source, dem_layer.crs(), context)
+        pre = build_predefined(features, dem_data, valid_mask)
+        feedback.pushInfo(f"{len(pre.units)} predefined units read from {len(features)} features.")
+        if pre.n_outside:
+            feedback.pushWarning(f"{pre.n_outside} predefined polygons outside the DEM were left out.")
+        if pre.n_overlaps:
+            feedback.pushWarning(
+                f"{pre.n_overlaps} predefined polygons overlap a previous one, which keeps the overlap."
+            )
+        if not pre.units:
+            return None
+        for name in ("plains_class_mask", "water_class_mask"):
+            m = getattr(self, name, None)
+            if m is not None:
+                setattr(self, name, m & ~pre.mask)
+        return pre
+
+    @staticmethod
+    def report_strips(predefined, feedback):
+        if predefined is not None and predefined.n_strips:
+            feedback.pushInfo(
+                f"{predefined.n_strips} strips narrower than a cell, enclosed by predefined units, "
+                "are units of the vector without cells on the raster."
+            )
+
     def finalize_labels(self, labels, valid_mask, min_cells, relabel=True, feedback=None):
         """
         Merge the slope units enclosed by plains / water bodies (smaller than ``min_cells``)
@@ -390,6 +488,9 @@ class SUQBaseAlgorithm(QgsProcessingAlgorithm):
             n = int(np.count_nonzero(labels == value))
             if n:
                 feedback.pushInfo(f"{name}: {n * cell_area / 1e6:.3f} km² (value {value}).")
+        n = int(np.unique(labels[labels < -1000]).size)
+        if n:
+            feedback.pushInfo(f"Predefined units: {n} (values -1001 and below).")
 
     def load_dem_and_terrain(
         self,

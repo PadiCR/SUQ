@@ -775,8 +775,256 @@ class TestPlainsAndWaterBodies(unittest.TestCase):
         self.assertAlmostEqual(m1.i_fin, m0.i_fin)
 
 
+def rect(x0, y0, x1, y1):
+    return ogr.CreateGeometryFromWkt(
+        f"POLYGON(({x0} {y0},{x1} {y0},{x1} {y1},{x0} {y1},{x0} {y0}))"
+    )
+
+
+def write_polygons(path, projection, features, field="name"):
+    """Vector of (wkt or geometry, value) polygons."""
+    srs = osr.SpatialReference()
+    srs.ImportFromWkt(projection)
+    ds = ogr.GetDriverByName("GPKG").CreateDataSource(path)
+    layer = ds.CreateLayer("p", srs=srs, geom_type=ogr.wkbUnknown)
+    layer.CreateField(ogr.FieldDefn(field, ogr.OFTString))
+    for geom, value in features:
+        f = ogr.Feature(layer.GetLayerDefn())
+        if value is not None:
+            f.SetField(0, value)
+        f.SetGeometry(geom)
+        layer.CreateFeature(f)
+    layer = None
+    ds = None
+
+
+def read_features(path):
+    ds = ogr.Open(path)
+    out = [(f.GetGeometryRef().Clone(), f.items()) for f in ds.GetLayer(0)]
+    ds = None
+    return out
+
+
+def coverage_errors(geoms):
+    """(largest overlap between two polygons, area of the union, sum of areas)."""
+    from SUQ.suq_core.predefined import _EnvelopeIndex, as_multipolygon, polygon_area
+
+    index = _EnvelopeIndex(geoms)
+    worst = 0.0
+    for i, g in enumerate(geoms):
+        for j in index.near(g):
+            if j > i:
+                worst = max(worst, polygon_area(g.Intersection(geoms[j])))
+    return worst, as_multipolygon(geoms).UnionCascaded().GetArea(), sum(g.GetArea() for g in geoms)
+
+
+class TestPredefinedUnits(unittest.TestCase):
+    """Predefined polygons laid over the slope units."""
+
+    def setUp(self):
+        # 40 x 40 cells of 10 m, origin (0, 400)
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(32632)
+        self.ref = RasterData(np.zeros((40, 40)), (0.0, 10.0, 0.0, 400.0, 0.0, -10.0),
+                              srs.ExportToWkt(), None)
+        self.valid = np.ones((40, 40), dtype=bool)
+        self.lab = np.ones((40, 40), dtype=np.int32)
+        self.lab[:, 20:] = 2
+
+    def build(self, *geoms):
+        from SUQ.suq_core.predefined import build_predefined
+
+        return build_predefined([(i, g, {"name": f"p{i}"}) for i, g in enumerate(geoms)],
+                                self.ref, self.valid)
+
+    def test_thin_diagonal_road_separates_the_units(self):
+        from SUQ.suq_core.predefined import overlay_predefined, stamp_predefined, exact_polygons
+
+        # 3 m wide, on 10 m cells, crossing the whole grid obliquely
+        road = ogr.CreateGeometryFromWkt("LINESTRING(-20 83, 420 291)").Buffer(1.5)
+        pre = self.build(road)
+        out = overlay_predefined(self.lab, pre.mask)
+        self.assertEqual(int(out.max()), 4)                      # 2 units cut in 2 each
+        stamped = stamp_predefined(out, pre)
+        polys, strips = exact_polygons(stamped, self.ref, pre)
+        self.assertEqual(strips, 0)
+        self.assertEqual(sorted(p[0] for p in polys), [1, 2, 3, 4])
+        dem_box = rect(0, 0, 400, 400)
+        inside = [g for _, g in polys] + [pre.units[0].geometry.Intersection(dem_box)]
+        worst, union, total = coverage_errors(inside)
+        self.assertLess(worst, 1e-6)
+        self.assertAlmostEqual(union, 160000.0, places=4)
+        self.assertAlmostEqual(total, 160000.0, places=4)
+        for _, g in polys:
+            self.assertEqual(g.GetGeometryName(), "POLYGON")
+            self.assertTrue(g.IsValid())
+        # the road itself is not changed, even outside the DEM
+        self.assertTrue(pre.units[0].geometry.Equals(road))
+
+    def test_small_piece_is_cleaned_but_never_across_the_road(self):
+        from SUQ.suq_core.predefined import overlay_predefined
+
+        # the road leaves a narrow strip of unit 1 next to unit 2
+        road = rect(170, 0, 180, 400)
+        pre = self.build(road)
+        out = overlay_predefined(self.lab, pre.mask)
+        self.assertEqual(int(out.max()), 3)
+        cleaned = clean_slope_units(out, 100.0, 120 * 100.0, method="quick")
+        self.assertEqual(int(cleaned.max()), 2)
+        self.assertEqual(cleaned[5, 19], cleaned[5, 30])         # joined to unit 2
+        self.assertNotEqual(cleaned[5, 19], cleaned[5, 5])       # not across the road
+        self.assertTrue(np.all(cleaned[pre.mask] == 0))
+
+    def test_enclosed_piece_is_kept(self):
+        from SUQ.suq_core.predefined import overlay_predefined
+
+        ring = rect(100, 100, 180, 180).Difference(rect(120, 120, 160, 160))
+        pre = self.build(ring)
+        out = overlay_predefined(self.lab, pre.mask)
+        cleaned, rep = clean_slope_units(out, 100.0, 5000.0, method="quick", return_report=True)
+        self.assertEqual(rep.n_kept_small, 1)
+        self.assertGreater(int(cleaned[26, 14]), 0)
+
+    def test_multipart_overlap_and_outside(self):
+        multi = ogr.CreateGeometryFromWkt(
+            "MULTIPOLYGON(((10 10,50 10,50 50,10 50,10 10)),((100 100,150 100,150 150,100 150,100 100)))"
+        )
+        pre = self.build(multi, rect(30, 30, 90, 90), rect(9000, 9000, 9100, 9100))
+        self.assertEqual([u.code for u in pre.units], [-1001, -1002, -1003])
+        self.assertEqual([u.source_id for u in pre.units], [0, 0, 1])
+        self.assertEqual(pre.n_outside, 1)
+        self.assertEqual(pre.n_overlaps, 1)
+        self.assertAlmostEqual(pre.units[2].geometry.GetArea(), 3600.0 - 400.0)
+
+    def test_predefined_cells_do_not_count_in_the_statistics(self):
+        dem = make_valley_dem()
+        valid = np.ones(dem.shape, dtype=bool)
+        _, _, s, c, nx, ny, nz = compute_slope_aspect(dem, 10.0, 10.0, valid_mask=valid)
+        grid = prepare_watershed_grid(dem, valid, 10.0, 10.0, mfd=True)
+        pre = np.zeros(dem.shape, dtype=bool)
+        pre[18:42, 3:17] = True                                  # a terrace on one slope
+        ang = np.random.default_rng(1).uniform(0, 2 * np.pi, dem.shape)
+        # the same terrain, with an aspect full of noise inside the predefined unit
+        s2, c2 = np.where(pre, np.sin(ang), s), np.where(pre, np.cos(ang), c)
+        calls = []
+
+        def half_basins(thc):
+            calls.append(thc)
+            return watershed_half_basins(grid, thc)
+
+        def run(s, c, mask, **kw):
+            return create_slope_units(
+                None, s, c, nx, ny, nz, 100.0, 40000.0, 1000.0, 0.1, valid_mask=valid,
+                half_basin_provider=half_basins, predefined_mask=mask, **kw)
+
+        clean, noisy = run(s, c, pre), run(s2, c2, pre)
+        self.assertTrue(np.array_equal(clean.labels, noisy.labels))
+        self.assertTrue(np.array_equal(clean.cv_map, noisy.cv_map))
+        self.assertTrue(np.array_equal(clean.area_map, noisy.area_map))
+        # without the mask the noise does divide the slope
+        self.assertGreater(run(s2, c2, None).n_units, run(s, c, None).n_units)
+        # no unit inside, every other cell has one, and every unit is contiguous
+        self.assertTrue(np.array_equal(clean.labels > 0, ~pre))
+        for i in range(1, clean.n_units + 1):
+            part = clean.labels == i
+            self.assertEqual(clump_labels(part.astype(np.int32), part)[1], 1)
+
+        opts = [
+            optimize_slope_units(
+                None, a, b, nx, ny, nz, 100.0, 40000.0, cvmin_range=(0.05, 0.3),
+                areamin_range=(1000.0, 5000.0), cleansize=1000.0, valid_mask=valid,
+                half_basin_provider=half_basins, predefined_mask=pre)
+            for a, b in ((s, c), (s2, c2))
+        ]
+        self.assertEqual(opts[0].best_f, opts[1].best_f)
+        self.assertTrue(np.array_equal(opts[0].best_cleaned_labels, opts[1].best_cleaned_labels))
+        self.assertTrue(np.all(opts[0].best_cleaned_labels[pre] == 0))
+
+    def test_flow_crosses_predefined_cells_in_the_hydrological_cleaning(self):
+        # catchments are measured through the road: water from upstream is not hidden
+        dem = make_valley_dem()
+        valid = np.ones(dem.shape, dtype=bool)
+        drainage = prepare_watershed_grid(dem, valid, 10.0, 10.0, mfd=True).drainage
+        for top, joined in ((20, True), (40, False)):     # 65% and 32% of the catchment
+            lab = np.zeros(dem.shape, dtype=np.int32)
+            lab[:top] = 3
+            lab[top + 1 :, :20] = 1
+            lab[top + 1 :, 20:] = 2
+            out = clean_slope_units(
+                lab, 100.0, 900 * 100.0, method="hydrological", drainage=drainage,
+                flow_mask=(lab == 0),
+            )
+            self.assertEqual(out[50, 5] == out[50, 35], joined)
+            self.assertEqual(int(out[10, 5] == out[50, 5]), 0)
+
+
+class TestSplit(unittest.TestCase):
+    """Division of slope units by polygons."""
+
+    def split(self, features, unit=None, min_area=0.0):
+        from SUQ.suq_core.split import Splitter
+
+        unit = unit if unit is not None else rect(0, 0, 100, 100)
+        pieces = Splitter([(g, (v,)) for g, v in features]).split(unit, min_area)
+        self.assertAlmostEqual(sum(p.area for p in pieces), unit.GetArea(), places=4)
+        worst, _, _ = coverage_errors([p.geometry for p in pieces])
+        self.assertLess(worst, 1e-6)
+        return [(round(p.area, 3), p.joined(1)[0]) for p in pieces]
+
+    def test_no_intersection_keeps_the_unit(self):
+        self.assertEqual(self.split([(rect(200, 200, 300, 300), "A")]), [(10000.0, None)])
+
+    def test_partial_cover_and_whole_cover(self):
+        self.assertEqual(self.split([(rect(-10, -10, 40, 110), "A")]), [(6000.0, None), (4000.0, "A")])
+        self.assertEqual(self.split([(rect(-10, -10, 400, 110), "A")]), [(10000.0, "A")])
+
+    def test_small_piece_joins_its_neighbour(self):
+        feats = [(rect(0, 0, 60, 100), "A"), (rect(60, 0, 99, 100), "B"), (rect(99, 0, 100, 100), "C")]
+        self.assertEqual(self.split(feats, min_area=500.0), [(6000.0, "A"), (4000.0, "B, C")])
+        self.assertEqual(len(self.split(feats, min_area=50.0)), 3)
+
+    def test_unit_smaller_than_the_minimum_joins_all_values(self):
+        feats = [(rect(0, 0, 30, 100), "A"), (rect(30, 0, 100, 100), "B")]
+        self.assertEqual(self.split(feats, min_area=20000.0), [(10000.0, "B, A")])
+
+    def test_disconnected_patches_are_separate(self):
+        feats = [(rect(0, 0, 100, 30), "A"), (rect(0, 70, 100, 100), "A"), (rect(0, 30, 100, 70), "B")]
+        self.assertEqual(self.split(feats, min_area=100.0), [(4000.0, "B"), (3000.0, "A"), (3000.0, "A")])
+
+    def test_same_value_has_no_border_and_overlaps_join(self):
+        feats = [(rect(0, 0, 50, 100), "A"), (rect(50, 0, 100, 100), "A")]
+        self.assertEqual(self.split(feats), [(10000.0, "A")])
+        feats = [(rect(0, 0, 60, 100), "A"), (rect(40, 0, 100, 100), "B")]
+        self.assertEqual(self.split(feats), [(4000.0, "A"), (4000.0, "B"), (2000.0, "A, B")])
+
+    def test_without_fields_every_polygon_divides(self):
+        from SUQ.suq_core.split import Splitter
+
+        s = Splitter([(rect(0, 0, 50, 100), ()), (rect(50, 0, 100, 100), ())])
+        self.assertEqual(len(s.split(rect(0, 0, 100, 100), 10.0)), 2)
+
+    def test_digitizing_noise_is_ignored(self):
+        feats = [(rect(0, 0, 50.001, 100), "A"), (rect(50, 0, 100, 100), "B")]
+        self.assertEqual([v for _, v in self.split(feats)], ["A", "B"])
+
+    def test_random_polygons_cover_the_unit_exactly(self):
+        rng = np.random.default_rng(1)
+        for _ in range(30):
+            feats = []
+            for k in range(8):
+                c = rng.uniform(0, 100, 2)
+                r = rng.uniform(10, 60)
+                a = np.sort(rng.uniform(0, 2 * np.pi, 9))
+                pts = [(c[0] + r * np.cos(t), c[1] + r * np.sin(t)) for t in a]
+                pts.append(pts[0])
+                wkt = "POLYGON((" + ",".join(f"{x} {y}" for x, y in pts) + "))"
+                feats.append((ogr.CreateGeometryFromWkt(wkt), f"v{k % 4}"))
+            out = self.split(feats, min_area=300.0)
+            self.assertTrue(len(out) == 1 or min(a for a, _ in out) >= 300.0)
+
+
 class TestQGISProviderIntegration(unittest.TestCase):
-    """Verify SUQPlugin & all 5 Processing algorithms load and run inside QGIS."""
+    """Verify SUQPlugin & all 6 Processing algorithms load and run inside QGIS."""
 
     def test_qgis_processing_provider(self):
         from qgis.core import QgsApplication, QgsProcessingFeedback
@@ -806,7 +1054,7 @@ class TestQGISProviderIntegration(unittest.TestCase):
             alg_ids = {alg.id() for alg in provider.algorithms()}
             self.assertEqual(
                 alg_ids,
-                {"suq:create", "suq:clean", "suq:metrics", "suq:optimize", "suq:nested"},
+                {"suq:create", "suq:clean", "suq:metrics", "suq:optimize", "suq:nested", "suq:split"},
             )
 
             # Execute suq:create end-to-end via Processing
@@ -943,6 +1191,8 @@ class TestQGISProviderIntegration(unittest.TestCase):
                 with open(txt, encoding="utf-8") as fh:
                     content = fh.read()
                 self.assertIn(f"cvmin   = {res['BEST_CVMIN']}", content)
+                self._check_predefined_and_split(registry, params, dem_path, dem_data, tmpdir)
+
                 ds = ogr.Open(clean_gpkg)
                 lyr = ds.GetLayer(0)
                 names = [lyr.GetLayerDefn().GetFieldDefn(i).GetName() for i in range(lyr.GetLayerDefn().GetFieldCount())]
@@ -954,6 +1204,125 @@ class TestQGISProviderIntegration(unittest.TestCase):
                 self.assertGreater(n_feat, 0)
 
             plugin.unload()
+
+    def _check_predefined_and_split(self, registry, params, dem_path, dem_data, tmpdir):
+        from qgis.core import QgsProcessingContext, QgsProcessingFeedback
+
+        def run(alg_id, p):
+            res, ok = registry.algorithmById(alg_id).run(
+                p, QgsProcessingContext(), QgsProcessingFeedback())
+            self.assertTrue(ok, alg_id)
+            return res
+
+        x0, y0 = 500000.0, 4800000.0
+        road = ogr.CreateGeometryFromWkt(
+            f"LINESTRING({x0 + 100} {y0 - 400},{x0 + 1400} {y0 - 900})").Buffer(5.0)
+        lake = rect(x0 + 900, y0 - 600, x0 + 1200, y0 - 300)
+        pre_path = os.path.join(tmpdir, "pre.gpkg")
+        write_polygons(pre_path, dem_data.projection, [(road, "road"), (lake, "lake")])
+        path = lambda name: os.path.join(tmpdir, name)  # noqa: E731
+
+        def check(tif, gpkg):
+            lab = read_raster(tif, dtype=np.int32).array
+            codes = np.unique(lab[lab < -1000])
+            self.assertTrue(set(codes.tolist()) <= {-1001, -1002} and codes.size == 2)
+            feats = read_features(gpkg)
+            names = {it["su_id"]: it["name"] for _, it in feats if it["class"] == "Predefined unit"}
+            self.assertEqual(names, {-1001: "road", -1002: "lake"})
+            exact = {it["su_id"]: g for g, it in feats if it["class"] == "Predefined unit"}
+            self.assertAlmostEqual(exact[-1001].SymDifference(road).GetArea(), 0.0, places=4)
+            worst, union, total = coverage_errors([g for g, _ in feats])
+            self.assertLess(worst, 1e-5)
+            self.assertAlmostEqual(union, 60 * 60 * 625.0, places=2)
+            ids = [it["su_id"] for _, it in feats if it["su_id"] > 0]
+            self.assertEqual(len(ids), len(set(ids)))            # never multipart
+            # units of the raster are contiguous
+            _, n = clump_labels(lab.astype(np.int64), lab > 0)
+            self.assertEqual(n, int(lab.max()))
+            return lab
+
+        run("suq:create", dict(params, PREDEFINED=pre_path, OUTPUT_RASTER=path("pc.tif"),
+                               OUTPUT_VECTOR=path("pc.gpkg"), OUTPUT_AREA_MAP=path("pa.tif"),
+                               OUTPUT_CV_MAP=path("pv.tif")))
+        created = check(path("pc.tif"), path("pc.gpkg"))
+        area = read_raster(path("pa.tif")).array
+        self.assertAlmostEqual(float(area[created == 1][0]), np.count_nonzero(created == 1) * 625.0)
+        self.assertTrue(np.all(area[created < 0] == 0))
+        for method in (0, 2):
+            run("suq:clean", {"INPUT_SU": path("pc.tif"), "DEM": dem_path, "CLEANSIZE": 60000.0,
+                              "METHOD": method, "PREDEFINED": pre_path,
+                              "OUTPUT_RASTER": path(f"pk{method}.tif"),
+                              "OUTPUT_VECTOR": path(f"pk{method}.gpkg")})
+            cleaned = check(path(f"pk{method}.tif"), path(f"pk{method}.gpkg"))
+            np.testing.assert_array_equal(cleaned < -1000, created < -1000)
+        # without the layer the codes are kept; over a plain raster the layer is laid first
+        run("suq:clean", {"INPUT_SU": path("pc.tif"), "DEM": dem_path, "CLEANSIZE": 60000.0,
+                          "METHOD": 2, "OUTPUT_RASTER": path("pn.tif")})
+        np.testing.assert_array_equal(read_raster(path("pn.tif"), dtype=np.int32).array, cleaned)
+        run("suq:clean", {"INPUT_SU": params["OUTPUT_RASTER"], "DEM": dem_path, "CLEANSIZE": 60000.0,
+                          "METHOD": 2, "PREDEFINED": pre_path, "OUTPUT_RASTER": path("pl.tif"),
+                          "OUTPUT_VECTOR": path("pl.gpkg")})
+        np.testing.assert_array_equal(check(path("pl.tif"), path("pl.gpkg")), cleaned)
+        # a different predefined layer is refused
+        other = path("other.gpkg")
+        write_polygons(other, dem_data.projection, [(lake, "lake")])
+        from qgis.core import QgsProcessingException
+        with self.assertRaises(QgsProcessingException):
+            registry.algorithmById("suq:clean").run(
+                {"INPUT_SU": path("pc.tif"), "DEM": dem_path, "PREDEFINED": other,
+                 "OUTPUT_RASTER": path("px.tif")},
+                QgsProcessingContext(), QgsProcessingFeedback(), catchExceptions=False)
+
+        run("suq:nested", {"DEM": dem_path, "THRESH": 300000.0, "AREAMIN": 20000.0,
+                           "CVMIN_LEVELS": "0.2, 0.4", "CLEANSIZE": 40000.0, "CLEAN_METHOD": 2,
+                           "PREDEFINED": pre_path, "OUTPUT_DIR": path("pnest")})
+        for f in sorted(os.listdir(path("pnest"))):
+            if f.endswith(".tif"):
+                check(os.path.join(path("pnest"), f), os.path.join(path("pnest"), f[:-4] + ".gpkg"))
+        run("suq:optimize", {"DEM": dem_path, "THRESH": 300000.0, "CLEANSIZE": 20000.0,
+                             "CVMIN_MIN": 0.1, "CVMIN_MAX": 0.3, "AREAMIN_MIN": 20000.0,
+                             "AREAMIN_MAX": 40000.0, "EPSILON_CV": 0.2, "EPSILON_AREA": 20000.0,
+                             "PREDEFINED": pre_path, "OUTPUT_RASTER": path("po.tif"),
+                             "OUTPUT_VECTOR": path("po.gpkg")})
+        check(path("po.tif"), path("po.gpkg"))
+
+        # suq:split on the cleaned units
+        litho = path("litho.gpkg")
+        write_polygons(litho, dem_data.projection, [
+            (rect(x0 - 50, y0 - 1600, x0 + 487.3, y0 + 50), "granite"),
+            (rect(x0 + 487.3, y0 - 1000.7, x0 + 1600, y0 + 50), "schist"),
+        ], field="class")                                        # name clash with the SU field
+        before = read_features(path("pk2.gpkg"))
+        res = run("suq:split", {"INPUT_SU": path("pk2.gpkg"), "SPLIT": litho, "FIELDS": ["class"],
+                                "MINSIZE": 10000.0, "DEM": dem_path,
+                                "OUTPUT_VECTOR": path("sp.gpkg"), "OUTPUT_RASTER": path("sp.tif")})
+        after = read_features(path("sp.gpkg"))
+        self.assertGreater(res["N_SPLIT"], 0)
+        for su in {it["su_id"] for _, it in before}:
+            a0 = sum(g.GetArea() for g, it in before if it["su_id"] == su)
+            a1 = sum(g.GetArea() for g, it in after if it["su_id"] == su)
+            self.assertAlmostEqual(a0, a1, places=2)             # nothing lost or joined
+        for g, it in after:
+            if it["su_id"] < 0:
+                self.assertIsNone(it["class_2"])
+        sid = [it["split_id"] for _, it in after if it["su_id"] > 0]
+        self.assertEqual(sorted(sid), list(range(1, len(sid) + 1)))
+        parts = {}
+        for _, it in after:
+            if it["su_id"] > 0:
+                parts.setdefault(it["su_id"], []).append(it["part"])
+        for g, it in after:
+            if it["su_id"] > 0 and len(parts[it["su_id"]]) > 1:
+                self.assertGreaterEqual(g.GetArea(), 10000.0)
+        self.assertTrue(any(len(p) > 1 for p in parts.values()))
+        worst, union, _ = coverage_errors([g for g, _ in after])
+        self.assertLess(worst, 1e-5)
+        self.assertAlmostEqual(union, 60 * 60 * 625.0, places=2)
+        values = {it["class_2"] for _, it in after}
+        self.assertTrue({"granite", "schist", None} <= values, values)
+        lab = read_raster(path("sp.tif"), dtype=np.int32).array
+        np.testing.assert_array_equal(lab < -1000, created < -1000)
+        self.assertTrue(set(sid) >= set(np.unique(lab[lab > 0]).tolist()))
 
 
 if __name__ == "__main__":

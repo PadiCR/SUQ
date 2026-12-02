@@ -137,6 +137,36 @@ def clump_labels(values: np.ndarray, mask: np.ndarray) -> Tuple[np.ndarray, int]
     return out.reshape(rows, cols), int(uniq.size)
 
 
+def unit_maps(
+    labels: np.ndarray,
+    components: Sequence[np.ndarray],
+    cover: np.ndarray,
+    cell_area: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Maps of the variance and area of the unit (> 0) of every cell. ``components`` are the
+    sine and cosine of the aspect, or the three components of the surface normal.
+    """
+    cv_map = np.zeros(labels.shape, dtype=np.float32)
+    area_map = np.zeros(labels.shape, dtype=np.float32)
+    sel = labels > 0
+    if not np.any(sel):
+        return cv_map, area_map
+    z = labels[sel].astype(np.int64)
+    size = int(z.max()) + 1
+    w = cover[sel].astype(np.float64)
+    cnt = np.bincount(z, weights=w, minlength=size)
+    sq = np.zeros(size, dtype=np.float64)
+    for comp in components:
+        sq += np.bincount(z, weights=(comp[sel] * w), minlength=size) ** 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cv = 1.0 - np.sqrt(sq) / cnt
+    cv = np.clip(np.nan_to_num(cv, nan=0.0), 0.0, 1.0)
+    cv_map[sel] = cv[z].astype(np.float32)
+    area_map[sel] = (np.bincount(z, minlength=size)[z] * cell_area).astype(np.float32)
+    return cv_map, area_map
+
+
 def create_slope_units(
     hydro: Optional[HydroGrid],
     sin_a: np.ndarray,
@@ -157,6 +187,7 @@ def create_slope_units(
     cover_mask: Optional[np.ndarray] = None,
     half_basin_provider: Optional[Callable[[int], np.ndarray]] = None,
     valid_mask: Optional[np.ndarray] = None,
+    predefined_mask: Optional[np.ndarray] = None,
 ) -> SlopeUnitResult:
     """
     Line-by-line in-memory port of the r.slopeunits.create (v2.0) iteration.
@@ -169,6 +200,9 @@ def create_slope_units(
       half_basin_provider  callable(threshold_in_cells) -> int array of half-basin IDs
                            (0 = none). Default: the native SUQ engine on ``hydro``.
       valid_mask           DEM mask; only needed when ``hydro`` is None.
+      predefined_mask      cells of predefined units. Like the plains, they get no unit and
+                           do not count in the statistics; the half-basins (the flow) do not
+                           depend on them. Units they cut come out as separate units.
     """
     if hydro is not None:
         valid = hydro.valid_mask
@@ -187,6 +221,8 @@ def create_slope_units(
     dem_mask = valid.copy()
     if plains_mask is not None:
         dem_mask &= ~plains_mask
+    if predefined_mask is not None:
+        dem_mask &= ~predefined_mask
 
     cover = dem_mask if cover_mask is None else (cover_mask & dem_mask)
     cov = cover.astype(np.float64)
@@ -279,15 +315,9 @@ def create_slope_units(
     labels, n_units = clump_labels(raw, dem_mask)
 
     # Area and variance of the final units
-    cv_map = np.zeros(shape, dtype=np.float32)
-    area_map = np.zeros(shape, dtype=np.float32)
-    if n_units > 0:
-        lab64 = labels.astype(np.int64)
-        cnt, cv = zonal_cv(lab64, dem_mask)
-        cells = np.bincount(lab64[dem_mask], minlength=n_units + 1)
-        cv = np.clip(np.nan_to_num(cv, nan=0.0), 0.0, 1.0)
-        cv_map[dem_mask] = cv[lab64[dem_mask]].astype(np.float32)
-        area_map[dem_mask] = (cells[lab64[dem_mask]] * cell_area).astype(np.float32)
+    cv_map, area_map = unit_maps(
+        labels, (nx, ny, nz) if use_3d_normal else (sin_a, cos_a), cover, cell_area
+    )
 
     return SlopeUnitResult(
         labels=labels,

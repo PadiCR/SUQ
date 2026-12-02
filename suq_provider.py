@@ -12,10 +12,11 @@ from .algorithms.suq_clean_algorithm import SUQCleanAlgorithm
 from .algorithms.suq_metrics_algorithm import SUQMetricsAlgorithm
 from .algorithms.suq_optimize_algorithm import SUQOptimizeAlgorithm
 from .algorithms.suq_nested_algorithm import SUQNestedAlgorithm
+from .algorithms.suq_split_algorithm import SUQSplitAlgorithm
 
 
 class SUQProvider(QgsProcessingProvider):
-    """Processing provider exposing the 5 SUQ slope unit algorithms."""
+    """Processing provider exposing the 6 SUQ slope unit algorithms."""
 
     def loadAlgorithms(self):
         """Register all SUQ algorithms."""
@@ -24,6 +25,7 @@ class SUQProvider(QgsProcessingProvider):
         self.addAlgorithm(SUQMetricsAlgorithm())
         self.addAlgorithm(SUQOptimizeAlgorithm())
         self.addAlgorithm(SUQNestedAlgorithm())
+        self.addAlgorithm(SUQSplitAlgorithm())
 
     def id(self):
         """Unique provider ID."""

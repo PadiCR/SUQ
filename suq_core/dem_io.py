@@ -103,9 +103,11 @@ CLASS_FIELD = "class"
 
 
 def _class_name(value: int) -> str:
-    """Name of the class of a label: slope unit (> 0), alluvial plain (-1), water body (-2)."""
+    """Class of a label: slope unit (> 0), plain (-1), water (-2), predefined (<= -1001)."""
     if value > 0:
         return "Slope unit"
+    if value < -1000:
+        return "Predefined unit"
     return {-1: "Alluvial plain", -2: "Water body"}.get(value, "Other")
 
 
@@ -116,8 +118,13 @@ def polygonize_labels(
     field_name: str = "su_id",
     extra_attributes: Optional[Dict[int, Dict[str, float]]] = None,
     progress_cb=None,
+    predefined=None,
 ) -> str:
     """Polygonize an integer slope-unit label array (0 = nodata) to vector.
+
+    With ``predefined`` (a PredefinedSet, already stamped in the labels) the predefined units
+    are written with their exact borders and attributes, and the units around them are fitted
+    to those borders. Single polygons only: no feature is ever multipart.
 
     Every feature gets an ``area_m2`` field with the area of its polygon (map units^2,
     i.e. m^2 for a projected CRS in metres).
@@ -163,6 +170,7 @@ def polygonize_labels(
             ftype = ogr.OFTInteger if isinstance(val, (int, np.integer)) else ogr.OFTReal
             layer.CreateField(ogr.FieldDefn(key, ftype))
             extra_fields.append(key)
+    pre_fields = _create_predefined_fields(layer, predefined)
 
     def _gdal_progress(complete, message, unknown):
         if progress_cb is not None:
@@ -180,13 +188,17 @@ def polygonize_labels(
         in_tx = True
 
     try:
-        gdal.Polygonize(
-            band,
-            mask_ds.GetRasterBand(1),
-            layer,
-            0,
-            callback=_gdal_progress if progress_cb is not None else None,
-        )
+        if predefined is not None and predefined.units:
+            _write_exact_polygons(layer, labels, reference, predefined, field_name, pre_fields,
+                                  extra_fields)
+        else:
+            gdal.Polygonize(
+                band,
+                mask_ds.GetRasterBand(1),
+                layer,
+                0,
+                callback=_gdal_progress if progress_cb is not None else None,
+            )
 
         layer.ResetReading()
         total_feats = layer.GetFeatureCount() or 1
@@ -219,6 +231,65 @@ def polygonize_labels(
         mask_ds = None
 
     return output_path
+
+
+def _field_type(values) -> int:
+    """OGR type that holds all the values (None is ignored)."""
+    values = [v for v in values if v is not None]
+    if values and all(isinstance(v, (int, np.integer)) for v in values):
+        return ogr.OFTInteger64
+    if values and all(isinstance(v, (int, float, np.number)) for v in values):
+        return ogr.OFTReal
+    return ogr.OFTString
+
+
+def _create_predefined_fields(layer, predefined) -> Dict[str, int]:
+    """Fields for the attributes of the predefined units: {attribute: field index}."""
+    if predefined is None or not predefined.units:
+        return {}
+    columns: Dict[str, list] = {}
+    for unit in predefined.units:
+        for key, value in unit.attributes.items():
+            columns.setdefault(key, []).append(value)
+    return {key: add_unique_field(layer, key, _field_type(vals)) for key, vals in columns.items()}
+
+
+def add_unique_field(layer, name: str, ftype: int) -> int:
+    """Create a field, with a numeric suffix if the name is taken; returns its index."""
+    defn = layer.GetLayerDefn()
+    taken = {defn.GetFieldDefn(i).GetName().lower() for i in range(defn.GetFieldCount())}
+    taken |= {"fid", "geom"}
+    new, k = name, 1
+    while new.lower() in taken:
+        k += 1
+        new = f"{name}_{k}"
+    layer.CreateField(ogr.FieldDefn(new, ftype))
+    return layer.GetLayerDefn().GetFieldCount() - 1
+
+
+def _write_exact_polygons(layer, labels, reference, predefined, field_name, pre_fields,
+                          extra_fields):
+    from .predefined import exact_polygons
+
+    polygons, _ = exact_polygons(labels, reference, predefined)
+    defn = layer.GetLayerDefn()
+    n_max = int(labels.max())
+    for label, geom in polygons:
+        feat = ogr.Feature(defn)
+        feat.SetField(field_name, int(label))
+        feat.SetGeometry(geom)
+        if label > n_max and "small_kept" in extra_fields:
+            feat.SetField("small_kept", 1)
+        layer.CreateFeature(feat)
+    for unit in predefined.units:
+        feat = ogr.Feature(defn)
+        feat.SetField(field_name, unit.code)
+        for key, index in pre_fields.items():
+            value = unit.attributes.get(key)
+            if value is not None:
+                feat.SetField(index, value)
+        feat.SetGeometry(unit.geometry)
+        layer.CreateFeature(feat)
 
 
 def rasterize_mask(vector_path: str, reference: RasterData) -> np.ndarray:

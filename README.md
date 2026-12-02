@@ -15,6 +15,8 @@ SUQ creates slope units, cleans them, measures their quality, finds the best par
 - Quality metrics and automatic search for the best parameters.
 - Nested slope units at several scales, where every unit fits exactly inside a unit of the coarser layer.
 - Optional detection of **alluvial plains** and **water bodies**, which are left out of the slope units and written as their own classes.
+- **Predefined slope units**: your own polygons (dams, road cuts and fills, terraces, water bodies, plains...) are kept exactly as they are, as units of their own.
+- **Split** of the slope units with the polygons of another layer (lithology, land use...), keeping the fields you choose.
 - Optional maximum unit area, 3D surface-normal variance (slope and aspect), and morphometric attributes.
 - Raster and vector outputs. Every vector output includes the unit area (`area_m2`).
 
@@ -37,6 +39,7 @@ SUQ creates slope units, cleans them, measures their quality, finds the best par
 2. **Create Slope Units** with those values, adding alluvial plains and water bodies if needed.
 3. **Clean Slope Units** to merge the units that are too small.
 4. **Slope Unit Metrics** to evaluate the result, or to compare alternatives.
+5. **Split Slope Units**, if the units must also follow lithology or other limits.
 
 Each tool explains its parameters in the help panel, and in the tooltip of each parameter.
 
@@ -87,6 +90,28 @@ Creates, cleans and scores the slope units for a range of minimum circular varia
 
 Creates one slope unit layer for each minimum circular variance in a list, from fine to coarse. Each coarser layer is built from the units of the finer one, so its borders always coincide with borders of the layer below. A `parent_su` field links each unit to the unit containing it.
 
+### 6. Split Slope Units
+
+Divides finished slope units with the polygons of another layer and adds the chosen fields to the pieces.
+
+- Every slope unit keeps its `su_id` and is divided on its own. `part` numbers its pieces, and `split_id` is unique for every piece.
+- Pieces of different slope units are never joined, and patches that do not touch are separate pieces.
+- Slope units outside the split polygons stay as they are, with the added fields empty.
+- A piece smaller than the minimum size joins the piece of the same slope unit it shares the longest border with. The values of both are kept, separated by commas, largest area first.
+- Alluvial plains, water bodies and predefined units are not divided.
+
+Run it last: Clean would join the pieces again. Faults must be drawn as polygons (for example fault blocks). A strip around a fault line is usually smaller than the minimum size: the unit is still divided there, and the strip joins one of the two sides.
+
+## Predefined slope units
+
+Create, Clean, Optimize and Nested accept a polygon layer of predefined units.
+
+- The flow and the half-basins are calculated on the whole DEM. The cells of the polygons do not count in the variance and area that decide if a half-basin is divided, so a flat reservoir or terrace does not divide the slopes around it.
+- The polygons are laid over the slope units. They keep their exact borders and attributes in the vector, and take every cell they touch in the raster.
+- A slope unit cut into several pieces becomes several slope units, never a multipart one. Clean merges the small pieces with its usual rules, but never across a predefined unit. A piece with no neighbour (enclosed by predefined units) is kept, with `small_kept = 1`.
+- Predefined units have priority over plains and water bodies. Multipart polygons are separated, and where two overlap the first one keeps the overlap.
+- In Clean, give the same layer used in Create, so that the vector keeps the exact borders. Clean can also lay the polygons over a slope unit raster that has none, but those units were then divided with the statistics of the whole DEM, so give the layer already in Create.
+
 ## Output classes
 
 | Raster value | Vector `class`  | Meaning                                   |
@@ -94,9 +119,10 @@ Creates one slope unit layer for each minimum circular variance in a list, from 
 | 1, 2, 3, …   | Slope unit      | Slope unit ID                             |
 | -1           | Alluvial plain  | Plains left out of the slope units        |
 | -2           | Water body      | Lakes and reservoirs detected in the DEM  |
+| ≤ -1001      | Predefined unit | Polygons given by the user, one value each |
 | 0            | —               | No data                                   |
 
-Small slope units enclosed by a plain or water body are merged into it. Clean keeps plains and water bodies unchanged, and Metrics ignores them.
+Small slope units enclosed by a plain or water body are merged into it. Clean keeps plains, water bodies and predefined units unchanged, and Metrics ignores them.
 
 ## Based on r.slopeunits
 

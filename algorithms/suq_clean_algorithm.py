@@ -16,6 +16,7 @@ from qgis.core import (
 
 from .base_algorithm import SUQBaseAlgorithm
 from ..suq_core.cleaning import absorb_enclosed_units, assign_classes, clean_slope_units
+from ..suq_core.predefined import is_predefined, overlay_predefined, stamp_predefined
 from ..suq_core.watershed import prepare_watershed_grid
 from ..suq_core.dem_io import polygonize_labels, read_raster, write_raster
 
@@ -33,6 +34,10 @@ class SUQCleanAlgorithm(SUQBaseAlgorithm):
 
 
     PARAM_HELP = {
+        "PREDEFINED": "The same predefined polygons used to create the slope units, so that the "
+        "vector keeps their exact borders and attributes (without them, the borders follow the "
+        "cells). If the slope unit raster has no predefined units yet, these polygons are laid "
+        "over it first: the units they cut are separated and the small pieces cleaned.",
         "DEM": "The DEM used to create the slope units, on the same grid as the slope "
         "unit raster. It provides the aspect and, for the hydrological method, the "
         "drainage directions.",
@@ -85,6 +90,7 @@ class SUQCleanAlgorithm(SUQBaseAlgorithm):
             )
         )
         self.add_clean_method_parameter(self.METHOD)
+        self.add_predefined_parameter()
         self.addParameter(
             QgsProcessingParameterRasterDestination(
                 self.OUTPUT_RASTER, "Output Cleaned Slope Units Raster"
@@ -122,6 +128,29 @@ class SUQCleanAlgorithm(SUQBaseAlgorithm):
                 "The slope-unit raster and the DEM must have the same grid "
                 f"(got {su_data.array.shape} and {dem_data.array.shape} cells)."
             )
+        src = su_data.array
+        pre_src = is_predefined(src)
+        predefined = self.load_predefined(
+            parameters, context, feedback, dem_layer, dem_data, valid_mask
+        )
+        if predefined is not None:
+            if np.any(pre_src):
+                if not np.array_equal(np.where(pre_src, src, 0), predefined.raster):
+                    raise QgsProcessingException(
+                        "The slope unit raster already has predefined units, and they are not "
+                        "those of the predefined layer. Use the layer the slope units were "
+                        "created with (same polygons, in the same order), or none."
+                    )
+            else:
+                feedback.pushInfo("Overlaying the predefined units...")
+            src = np.where(src < 0, src, overlay_predefined(src, predefined.mask))
+            src = stamp_predefined(src, predefined)
+            pre_src = predefined.mask
+        elif np.any(pre_src):
+            feedback.pushWarning(
+                "The predefined layer was not given: the predefined units are kept, but in the "
+                "vector their borders follow the cells and they have no attributes."
+            )
         drainage = None
         if method == "hydrological":
             feedback.pushInfo("Computing drainage directions (r.watershed, multiple flow)...")
@@ -139,11 +168,10 @@ class SUQCleanAlgorithm(SUQBaseAlgorithm):
             del grid
 
         feedback.pushInfo(f"Cleaning slope units < {cleansize} m² using '{method}' mode...")
-        # plains (-1) and water bodies (-2) of the input stay as they are
-        src = su_data.array
+        # plains (-1), water bodies (-2) and predefined units of the input stay as they are
         plains_cls = src == -1
         if plains_mask is not None:
-            plains_cls = plains_cls | (plains_mask & (src >= 0))
+            plains_cls = plains_cls | (plains_mask & (src >= 0) & ~pre_src)
         water_cls = src == -2
         left_out = plains_cls | water_cls
         cleaned, report = clean_slope_units(
@@ -156,6 +184,7 @@ class SUQCleanAlgorithm(SUQBaseAlgorithm):
             plains_mask=left_out if np.any(left_out) else None,
             drainage=drainage,
             return_report=True,
+            flow_mask=pre_src if np.any(pre_src) else None,
         )
         min_cells = max(1, int(np.ceil(cleansize / su_data.cell_area)))
         if np.any(left_out):
@@ -168,6 +197,9 @@ class SUQCleanAlgorithm(SUQBaseAlgorithm):
             cleaned = assign_classes(
                 lab, valid_mask | left_out, plains_cls, water_cls, absorbed, relabel=True
             )
+        if np.any(pre_src):
+            cleaned = np.where(pre_src, src, cleaned).astype(np.int32)
+        if np.any(cleaned < 0):
             self.report_classes(cleaned, su_data.cell_area, feedback)
 
         n_units = int(cleaned.max())
@@ -183,7 +215,7 @@ class SUQCleanAlgorithm(SUQBaseAlgorithm):
         if report.n_kept_small:
             feedback.pushInfo(
                 f"{report.n_kept_small} units are still smaller than {cleansize:g} m² because "
-                "no neighbour could be merged without crossing a ridge or a river "
+                "they have no valid neighbour (ridges, rivers or left-out areas around them) "
                 "(small_kept = 1 in the vector)."
             )
         write_raster(out_raster, cleaned, su_data, nodata=0, gdal_dtype=gdal.GDT_Int32)
@@ -196,7 +228,10 @@ class SUQCleanAlgorithm(SUQBaseAlgorithm):
             sizes = np.bincount(np.where(cleaned > 0, cleaned, 0).ravel())
             for su_id, attr_dict in attrs.items():
                 attr_dict["small_kept"] = int(sizes[su_id] < min_cells)
-            polygonize_labels(cleaned, su_data, out_vector, extra_attributes=attrs)
+            polygonize_labels(
+                cleaned, su_data, out_vector, extra_attributes=attrs, predefined=predefined
+            )
+            self.report_strips(predefined, feedback)
             results[self.OUTPUT_VECTOR] = out_vector
 
         feedback.setProgress(100)

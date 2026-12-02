@@ -87,13 +87,16 @@ def clean_slope_units(
     plains_mask: Optional[np.ndarray] = None,
     drainage: Optional[np.ndarray] = None,
     return_report: bool = False,
+    flow_mask: Optional[np.ndarray] = None,
 ):
     """
     Merge slope units smaller than ``cleansize`` (m^2) into neighbours.
 
     ``drainage`` (r.watershed direction codes, e.g. ``WatershedGrid.drainage``) is required
-    by method 'hydrological'. Returns the relabelled array (1..K, 0 = nodata), plus a
-    ``CleaningReport`` when ``return_report`` is True.
+    by method 'hydrological'. ``flow_mask`` are cells without a unit that water still crosses
+    (predefined units): they carry the flow when catchments are measured. Returns the
+    relabelled array (1..K, 0 = nodata), plus a ``CleaningReport`` when ``return_report``
+    is True.
     """
     if method not in ("hydrological", "detailed", "quick"):
         raise ValueError(f"unknown cleaning method {method!r}")
@@ -114,7 +117,7 @@ def clean_slope_units(
         raise ValueError("method 'hydrological' needs the drainage directions")
     use_aspect = method != "quick" and sin_a is not None and cos_a is not None
     graph = _UnitGraph(lab, n_units, sin_a if use_aspect else None, cos_a if use_aspect else None,
-                       drainage if hydro else None)
+                       drainage if hydro else None, flow_mask)
     report.n_small = int(np.count_nonzero((graph.size[1:] > 0) & (graph.size[1:] < min_cells)))
 
     pending = [u for u in range(1, n_units + 1) if 0 < graph.size[u] < min_cells]
@@ -169,7 +172,7 @@ def classify_borders(labels: np.ndarray, drainage: np.ndarray):
 class _UnitGraph:
     """Adjacency of (merged) slope units; each original border piece keeps its own class."""
 
-    def __init__(self, lab, n_units, sin_a, cos_a, drainage):
+    def __init__(self, lab, n_units, sin_a, cos_a, drainage, flow_mask=None):
         self.lab = lab
         n = n_units + 1
         flat = lab.ravel()
@@ -199,7 +202,10 @@ class _UnitGraph:
         self.hydro = drainage is not None
         if self.hydro:
             code = np.abs(np.asarray(drainage, dtype=np.int64))
-            code[(code > 8) | (lab == 0)] = 0
+            flows = lab > 0
+            if flow_mask is not None:
+                flows = flows | flow_mask
+            code[(code > 8) | ~flows] = 0
             dr = _ASP_R[code].astype(np.float64)
             dc = _ASP_C[code].astype(np.float64)
             nrm = np.hypot(dr, dc)
@@ -282,8 +288,8 @@ class _UnitGraph:
         # keeps the cells with its lowest and highest tin: the smallest catchment containing
         # the group is the first common downstream cell of these two.
         if self.hydro:
-            self.rec, self.acc = _sfd_receiver_and_accumulation(code, lab > 0)
-            self.tin = _preorder(self.rec, flat > 0)
+            self.rec, self.acc = _sfd_receiver_and_accumulation(code, flows)
+            self.tin = _preorder(self.rec, flows.ravel())
             idx = np.flatnonzero(flat > 0)
             t = self.tin[idx]
             o = np.lexsort((t, flat[idx]))

@@ -20,6 +20,7 @@ from qgis.core import (
 from .base_algorithm import SUQBaseAlgorithm
 from ..suq_core.dem_io import polygonize_labels, write_raster
 from ..suq_core.optimize import optimize_slope_units
+from ..suq_core.predefined import stamp_predefined
 from ..suq_core.terrain import aspect_cover_mask
 
 
@@ -216,6 +217,7 @@ class SUQOptimizeAlgorithm(SUQBaseAlgorithm):
         )
 
         self.add_plains_water_parameters(slope_and_area=True)
+        self.add_predefined_parameter()
         self.add_engine_parameters()
         self.addParameter(
             QgsProcessingParameterRasterDestination(
@@ -300,6 +302,9 @@ class SUQOptimizeAlgorithm(SUQBaseAlgorithm):
             **self.exclusion_kwargs(parameters, context),
         )
 
+        predefined = self.load_predefined(
+            parameters, context, feedback, dem_layer, dem_data, valid_mask
+        )
         clean_method, clean_drainage = self.clean_method_and_drainage(
             parameters, self.CLEAN_METHOD, context, feedback, dem_data, valid_mask,
             needed=cleansize > 0,
@@ -337,6 +342,7 @@ class SUQOptimizeAlgorithm(SUQBaseAlgorithm):
                 half_basin_provider=provider,
                 valid_mask=valid_mask,
                 log=feedback.pushInfo,
+                predefined_mask=predefined.mask if predefined is not None else None,
             )
         finally:
             close_engine()
@@ -351,6 +357,7 @@ class SUQOptimizeAlgorithm(SUQBaseAlgorithm):
             opt.best_cleaned_labels, valid_mask,
             max(opt.best_areamin, cleansize) / dem_data.cell_area, feedback=feedback,
         )
+        best_labels = stamp_predefined(best_labels, predefined)
         self.report_classes(best_labels, dem_data.cell_area, feedback)
         write_raster(out_raster, best_labels, dem_data, nodata=0, gdal_dtype=gdal.GDT_Int32)
 
@@ -370,7 +377,10 @@ class SUQOptimizeAlgorithm(SUQBaseAlgorithm):
                 cos_a,
                 dem_data.cell_area,
             )
-            polygonize_labels(best_labels, dem_data, out_vector, extra_attributes=attrs)
+            polygonize_labels(
+                best_labels, dem_data, out_vector, extra_attributes=attrs, predefined=predefined
+            )
+            self.report_strips(predefined, feedback)
             results[self.OUTPUT_VECTOR] = out_vector
 
         if out_csv:
@@ -417,6 +427,7 @@ class SUQOptimizeAlgorithm(SUQBaseAlgorithm):
                 f"{self.parameterAsInt(parameters, self.CONVERGENCE, context) or 5}",
                 f"  Plains mask: {plains_layer.source() if plains_layer else 'none'}",
                 f"  Automatic plains detection: {'yes' if auto_plains else 'no'}",
+                f"  Predefined units: {len(predefined.units) if predefined else 'none'}",
                 f"  Maximum slope unit area: {areamax if areamax > 0 else 'no limit'}",
                 f"  3D surface normal variance: {'yes' if use_3d else 'no'}",
                 f"  Cleaning: {cleansize} m2, method {clean_method}",

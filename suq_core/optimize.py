@@ -71,12 +71,15 @@ def optimize_slope_units(
     half_basin_provider: Optional[Callable[[int], np.ndarray]] = None,
     valid_mask: Optional[np.ndarray] = None,
     log: Optional[Callable[[str], None]] = None,
+    predefined_mask: Optional[np.ndarray] = None,
 ) -> OptimizationResult:
     """
     Find optimal (cvmin, areamin) maximizing the Espindola/Alvioli objective function F.
 
     Half-basins come from ``half_basin_provider`` (any engine) or, if it is None, from the
     fast D8 engine on ``hydro``. ``valid_mask`` is only needed when ``hydro`` is None.
+    ``predefined_mask`` are the cells of predefined units: they get no unit and do not count
+    in the statistics of any candidate.
     """
     cv_lo, cv_hi = sorted((float(cvmin_range[0]), float(cvmin_range[1])))
     area_lo, area_hi = sorted((float(areamin_range[0]), float(areamin_range[1])))
@@ -118,6 +121,7 @@ def optimize_slope_units(
             cover_mask=cover_mask,
             half_basin_provider=provider,
             valid_mask=valid_mask,
+            predefined_mask=predefined_mask,
         ).labels
         if cleansize > 0:
             cleaned = clean_slope_units(
@@ -129,6 +133,7 @@ def optimize_slope_units(
                 method=clean_method,
                 plains_mask=plains_mask,
                 drainage=clean_drainage,
+                flow_mask=predefined_mask,
             )
         else:
             cleaned = raw

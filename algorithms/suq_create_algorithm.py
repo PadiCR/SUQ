@@ -14,6 +14,7 @@ from qgis.core import (
 
 from .base_algorithm import SUQBaseAlgorithm
 from ..suq_core.dem_io import polygonize_labels, write_raster
+from ..suq_core.predefined import stamp_predefined
 from ..suq_core.slope_units import create_slope_units
 from ..suq_core.terrain import aspect_cover_mask
 
@@ -164,6 +165,7 @@ class SUQCreateAlgorithm(SUQBaseAlgorithm):
             )
         )
         self.add_plains_water_parameters(slope_and_area=False)
+        self.add_predefined_parameter()
         self.add_engine_parameters()
         self.addParameter(
             QgsProcessingParameterBoolean(
@@ -242,6 +244,10 @@ class SUQCreateAlgorithm(SUQBaseAlgorithm):
             **self.exclusion_kwargs(parameters, context),
         )
 
+        predefined = self.load_predefined(
+            parameters, context, feedback, dem_layer, dem_data, valid_mask
+        )
+
         provider, close_engine = self.make_half_basin_provider(
             parameters, context, feedback, dem_layer, dem_data, valid_mask, thresh, rf, maxiter
         )
@@ -268,6 +274,7 @@ class SUQCreateAlgorithm(SUQBaseAlgorithm):
                 cover_mask=aspect_cover_mask(valid_mask),
                 half_basin_provider=provider,
                 valid_mask=valid_mask,
+                predefined_mask=predefined.mask if predefined is not None else None,
             )
         finally:
             close_engine()
@@ -275,6 +282,7 @@ class SUQCreateAlgorithm(SUQBaseAlgorithm):
         labels = self.finalize_labels(
             res.labels, valid_mask, areamin / dem_data.cell_area, feedback=feedback
         )
+        labels = stamp_predefined(labels, predefined)
         res.cv_map[labels <= 0] = 0.0
         res.area_map[labels <= 0] = 0.0
         self.report_classes(labels, dem_data.cell_area, feedback)
@@ -301,8 +309,10 @@ class SUQCreateAlgorithm(SUQBaseAlgorithm):
                 else None
             )
             polygonize_labels(
-                labels, dem_data, out_vector, extra_attributes=attrs, progress_cb=pcb
+                labels, dem_data, out_vector, extra_attributes=attrs, progress_cb=pcb,
+                predefined=predefined,
             )
+            self.report_strips(predefined, feedback)
             results[self.OUTPUT_VECTOR] = out_vector
 
         feedback.setProgress(100)
